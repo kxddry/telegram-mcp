@@ -9,6 +9,8 @@ import os
 import shutil
 import struct
 import tempfile
+import xml.etree.ElementTree as ET
+import zipfile
 from uuid import uuid4
 
 from pypdf import PdfReader
@@ -1642,6 +1644,9 @@ async def view_video(
 
 
 _INSPECT_IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
+_INSPECT_DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+_DOCX_XML_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+_MAX_DOCX_XML_BYTES = 20 * 1024 * 1024
 _INSPECT_TEXT_EXTENSIONS = {
     ".txt",
     ".csv",
@@ -1653,6 +1658,66 @@ _INSPECT_TEXT_EXTENSIONS = {
     ".xml",
     ".html",
 }
+
+
+def _docx_paragraph_text(paragraph: ET.Element) -> str:
+    parts: list[str] = []
+    tag_t = f"{{{_DOCX_XML_NS}}}t"
+    tag_tab = f"{{{_DOCX_XML_NS}}}tab"
+    tag_br = f"{{{_DOCX_XML_NS}}}br"
+    tag_cr = f"{{{_DOCX_XML_NS}}}cr"
+    for elem in paragraph.iter():
+        if elem.tag == tag_t and elem.text:
+            parts.append(elem.text)
+        elif elem.tag == tag_tab:
+            parts.append("\t")
+        elif elem.tag in (tag_br, tag_cr):
+            parts.append("\n")
+    return "".join(parts).strip()
+
+
+def _docx_table_lines(table: ET.Element) -> list[str]:
+    tag_tr = f"{{{_DOCX_XML_NS}}}tr"
+    tag_tc = f"{{{_DOCX_XML_NS}}}tc"
+    tag_p = f"{{{_DOCX_XML_NS}}}p"
+    rows: list[str] = []
+    for row in table.findall(tag_tr):
+        cells: list[str] = []
+        for cell in row.findall(tag_tc):
+            cell_lines = [text for p in cell.findall(tag_p) if (text := _docx_paragraph_text(p))]
+            cells.append(" ".join(cell_lines))
+        if any(cells):
+            rows.append(" | ".join(cells))
+    return rows
+
+
+def _extract_docx_text(data: bytes) -> str:
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        info = archive.getinfo("word/document.xml")
+        if info.file_size > _MAX_DOCX_XML_BYTES:
+            raise ValueError("DOCX XML payload exceeds maximum allowed size.")
+        xml_bytes = archive.read(info)
+    if len(xml_bytes) > _MAX_DOCX_XML_BYTES:
+        raise ValueError("DOCX XML payload exceeds maximum allowed size.")
+    if b"<!ENTITY" in xml_bytes or b"<!DOCTYPE" in xml_bytes:
+        raise ValueError("DOCX XML contains disallowed entity declarations.")
+    root = ET.fromstring(xml_bytes)
+    body = root.find(f"{{{_DOCX_XML_NS}}}body")
+    if body is None:
+        return ""
+    tag_p = f"{{{_DOCX_XML_NS}}}p"
+    tag_tbl = f"{{{_DOCX_XML_NS}}}tbl"
+    blocks: list[str] = []
+    for child in body:
+        if child.tag == tag_p:
+            text = _docx_paragraph_text(child)
+            if text:
+                blocks.append(text)
+        elif child.tag == tag_tbl:
+            rows = _docx_table_lines(child)
+            if rows:
+                blocks.append("\n".join(rows))
+    return "\n\n".join(blocks).strip()
 
 
 def _sniff_image_format(data: bytes) -> Optional[str]:
@@ -1712,8 +1777,9 @@ async def inspect_document(
 
         is_image = mime_type.startswith("image/") or ext in _INSPECT_IMAGE_EXTENSIONS
         is_pdf = mime_type == "application/pdf" or ext == ".pdf"
+        is_docx = mime_type == _INSPECT_DOCX_MIME or ext == ".docx"
         is_text = mime_type.startswith("text/") or ext in _INSPECT_TEXT_EXTENSIONS
-        if not (is_image or is_pdf or is_text):
+        if not (is_image or is_pdf or is_docx or is_text):
             # Nothing below can read it, so do not download it just to say so.
             return (
                 f"File format '{filename}' ({mime_type}) "
@@ -1766,6 +1832,22 @@ async def inspect_document(
                     "inspect_document",
                     err,
                     user_message="Error reading PDF.",
+                    chat_id=chat_id,
+                    message_id=message_id,
+                )
+
+        if is_docx:
+            try:
+                full_text = _extract_docx_text(data)
+                del data
+                if not full_text:
+                    return f"Document '{filename}' does not contain readable text."
+                return f"Contents of document '{filename}':\n\n{full_text}"
+            except Exception as err:
+                return log_and_format_error(
+                    "inspect_document",
+                    err,
+                    user_message="Error reading DOCX.",
                     chat_id=chat_id,
                     message_id=message_id,
                 )

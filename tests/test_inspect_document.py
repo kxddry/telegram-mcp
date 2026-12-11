@@ -247,3 +247,84 @@ async def test_inspect_document_does_not_download_a_file_it_cannot_read(monkeypa
 
     assert "is not currently supported" in result
     client.download_media.assert_not_called()
+
+
+def _make_docx_bytes(xml_body: str) -> bytes:
+    import zipfile
+
+    xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        f"<w:body>{xml_body}</w:body>"
+        "</w:document>"
+    )
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as archive:
+        archive.writestr("word/document.xml", xml.encode("utf-8"))
+    return buf.getvalue()
+
+
+@pytest.mark.asyncio
+async def test_inspect_document_docx(monkeypatch):
+    docx_bytes = _make_docx_bytes(
+        "<w:p><w:r><w:t>Hello </w:t></w:r><w:r><w:t>DOCX</w:t></w:r></w:p>"
+        "<w:tbl><w:tr>"
+        "<w:tc><w:p><w:r><w:t>Col1</w:t></w:r></w:p></w:tc>"
+        "<w:tc><w:p><w:r><w:t>Col2</w:t></w:r></w:p></w:tc>"
+        "</w:tr></w:tbl>"
+    )
+    msg = SimpleNamespace(
+        id=40,
+        media=object(),
+        file=SimpleNamespace(
+            name="report.docx",
+            mime_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        ),
+    )
+    client = MockClient(message=msg, media_bytes=docx_bytes)
+    monkeypatch.setattr(media, "get_client", lambda account=None: client)
+    monkeypatch.setattr(media, "resolve_entity", AsyncMock(return_value="entity"))
+
+    result = await _inspect_document(123, 40)
+
+    assert "Contents of document 'report.docx':" in result
+    assert "Hello DOCX" in result
+    assert "Col1 | Col2" in result
+
+
+@pytest.mark.asyncio
+async def test_inspect_document_docx_empty_and_corrupt(monkeypatch):
+    empty_docx = _make_docx_bytes("<w:p/>")
+    msg = SimpleNamespace(
+        id=41,
+        media=object(),
+        file=SimpleNamespace(name="empty.docx", mime_type="application/octet-stream"),
+    )
+    monkeypatch.setattr(media, "get_client", lambda account=None: MockClient(msg, empty_docx))
+    monkeypatch.setattr(media, "resolve_entity", AsyncMock(return_value="entity"))
+
+    result = await _inspect_document(123, 41)
+    assert "does not contain readable text" in result
+
+    monkeypatch.setattr(media, "get_client", lambda account=None: MockClient(msg, b"not-a-zip"))
+    err_result = await _inspect_document(123, 41)
+    assert "Error reading DOCX" in err_result
+
+
+@pytest.mark.asyncio
+async def test_inspect_document_docx_rejects_entity_declarations(monkeypatch):
+    import zipfile
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as archive:
+        archive.writestr("word/document.xml", b"<!DOCTYPE foo [<!ENTITY xxe 'boom'>]><a/>")
+    msg = SimpleNamespace(
+        id=42,
+        media=object(),
+        file=SimpleNamespace(name="evil.docx", mime_type="application/octet-stream"),
+    )
+    monkeypatch.setattr(media, "get_client", lambda account=None: MockClient(msg, buf.getvalue()))
+    monkeypatch.setattr(media, "resolve_entity", AsyncMock(return_value="entity"))
+
+    result = await _inspect_document(123, 42)
+    assert "Error reading DOCX" in result
