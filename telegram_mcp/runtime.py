@@ -613,7 +613,7 @@ def _apply_file_extension_overrides(
 _PROXY_TYPES_SOCKS_HTTP = {"socks5", "socks4", "http"}
 _PROXY_TYPES_ALL = _PROXY_TYPES_SOCKS_HTTP | {"mtproxy"}
 _PROXY_MODES = {"always", "fallback"}
-_DEFAULT_DIRECT_CONNECT_TIMEOUT = 5.0
+_DEFAULT_DIRECT_CONNECT_TIMEOUT = 15.0
 _ENV_PROXY_VARS = (
     "ALL_PROXY",
     "all_proxy",
