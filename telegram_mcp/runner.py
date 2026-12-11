@@ -230,7 +230,7 @@ async def _connect_authorized_client(label, client) -> None:
     max_attempts = 4
     for attempt in range(1, max_attempts + 1):
         try:
-            await client.connect()
+            await connect_client(client, label=label)
             break
         except AuthKeyDuplicatedError:
             if attempt >= max_attempts:

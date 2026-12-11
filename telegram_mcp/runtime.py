@@ -6,6 +6,7 @@ import json
 import time
 import asyncio
 import logging
+import math
 import unicodedata
 import inspect
 
@@ -611,6 +612,212 @@ def _apply_file_extension_overrides(
 
 _PROXY_TYPES_SOCKS_HTTP = {"socks5", "socks4", "http"}
 _PROXY_TYPES_ALL = _PROXY_TYPES_SOCKS_HTTP | {"mtproxy"}
+_PROXY_MODES = {"always", "fallback"}
+_DEFAULT_DIRECT_CONNECT_TIMEOUT = 5.0
+_ENV_PROXY_VARS = (
+    "ALL_PROXY",
+    "all_proxy",
+    "HTTPS_PROXY",
+    "https_proxy",
+    "HTTP_PROXY",
+    "http_proxy",
+)
+_ENV_PROXY_SCHEME_MAP = {
+    "socks5": "socks5",
+    "socks5h": "socks5",
+    "socks4": "socks4",
+    "socks4a": "socks4",
+    "http": "http",
+    "https": "http",
+}
+
+
+class _ProxyFallbackConfig(NamedTuple):
+    label: str
+    proxy: Any
+    connection: Optional[Any]
+    direct_timeout: float
+
+
+_client_proxy_fallbacks: dict[int, _ProxyFallbackConfig] = {}
+
+
+def _get_proxy_mode(label: str) -> str:
+    raw = _get_proxy_env("MODE", label)
+    if not raw:
+        return "always"
+    mode = raw.strip().lower()
+    if mode not in _PROXY_MODES:
+        raise ValidationError(
+            f"Invalid TELEGRAM_PROXY_MODE '{mode}'. "
+            f"Expected one of: {', '.join(sorted(_PROXY_MODES))}."
+        )
+    return mode
+
+
+def _get_direct_connect_timeout(label: str) -> float:
+    raw = os.getenv(f"TELEGRAM_DIRECT_CONNECT_TIMEOUT_{label.upper()}") or os.getenv(
+        "TELEGRAM_DIRECT_CONNECT_TIMEOUT"
+    )
+    if not raw:
+        return _DEFAULT_DIRECT_CONNECT_TIMEOUT
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise ValidationError(
+            f"TELEGRAM_DIRECT_CONNECT_TIMEOUT must be a positive number, got '{raw}'."
+        ) from exc
+    if not math.isfinite(value) or value <= 0:
+        raise ValidationError(
+            f"TELEGRAM_DIRECT_CONNECT_TIMEOUT must be a positive number, got '{raw}'."
+        )
+    return value
+
+
+def _parse_proxy_url(url: str) -> Optional[dict[str, Any]]:
+    parsed = urlparse(url.strip())
+    proxy_type = _ENV_PROXY_SCHEME_MAP.get(parsed.scheme.lower())
+    if not proxy_type or not parsed.hostname or parsed.port is None:
+        return None
+    proxy: dict[str, Any] = {
+        "proxy_type": proxy_type,
+        "addr": parsed.hostname,
+        "port": parsed.port,
+        "rdns": True,
+    }
+    if parsed.username:
+        proxy["username"] = unquote(parsed.username)
+    if parsed.password:
+        proxy["password"] = unquote(parsed.password)
+    return proxy
+
+
+def _build_env_fallback_proxy() -> tuple[Optional[Any], Optional[Any]]:
+    for name in _ENV_PROXY_VARS:
+        raw = os.getenv(name)
+        if not raw:
+            continue
+        proxy = _parse_proxy_url(raw)
+        if proxy is None:
+            continue
+        try:
+            import python_socks  # noqa: F401
+        except ImportError:
+            return None, None
+        return proxy, None
+    return None, None
+
+
+def _proxy_dict_to_url(proxy: dict[str, Any]) -> str:
+    scheme = proxy["proxy_type"]
+    auth = ""
+    if proxy.get("username"):
+        auth = proxy["username"]
+        if proxy.get("password"):
+            auth = f"{auth}:{proxy['password']}"
+        auth += "@"
+    return f"{scheme}://{auth}{proxy['addr']}:{proxy['port']}"
+
+
+def _configured_http_proxy(label: str) -> Optional[dict[str, Any]]:
+    proxy_type = (_get_proxy_env("TYPE", label) or "").strip().lower()
+    if proxy_type not in _PROXY_TYPES_SOCKS_HTTP:
+        return None
+    host = _get_proxy_env("HOST", label)
+    port_raw = _get_proxy_env("PORT", label)
+    if not host or not port_raw or not port_raw.isdigit():
+        return None
+    return {
+        "proxy_type": proxy_type,
+        "addr": host,
+        "port": int(port_raw),
+        "username": _get_proxy_env("USERNAME", label),
+        "password": _get_proxy_env("PASSWORD", label),
+    }
+
+
+def _first_env_proxy() -> Optional[dict[str, Any]]:
+    for name in _ENV_PROXY_VARS:
+        raw = os.getenv(name)
+        proxy = _parse_proxy_url(raw) if raw else None
+        if proxy is not None:
+            return proxy
+    return None
+
+
+def get_http_fallback_proxy_url(label: str = "") -> Optional[str]:
+    if _get_proxy_mode(label) != "fallback":
+        return None
+    proxy = _configured_http_proxy(label) or _first_env_proxy()
+    if proxy is None:
+        return None
+    if proxy["proxy_type"] != "http":
+        try:
+            import socksio  # noqa: F401
+        except ImportError:
+            return None
+    return _proxy_dict_to_url(proxy)
+
+
+def _describe_proxy(proxy: Any) -> str:
+    if isinstance(proxy, dict):
+        return f"{proxy.get('proxy_type')}://{proxy.get('addr')}:{proxy.get('port')}"
+    if isinstance(proxy, tuple) and len(proxy) >= 2:
+        return f"mtproxy://{proxy[0]}:{proxy[1]}"
+    return "configured proxy"
+
+
+def _apply_client_proxy(cl: TelegramClient, proxy: Any, connection: Optional[Any]) -> None:
+    if connection is not None and hasattr(cl, "_connection"):
+        cl._connection = connection
+    elif hasattr(cl, "_connection"):
+        from telethon.network import ConnectionTcpFull
+
+        cl._connection = ConnectionTcpFull
+    if hasattr(cl, "set_proxy"):
+        cl.set_proxy(proxy)
+    elif hasattr(cl, "_proxy"):
+        cl._proxy = proxy
+
+
+async def connect_client(
+    cl: TelegramClient, *, label: str = "", timeout: Optional[float] = None
+) -> None:
+    fallback = _client_proxy_fallbacks.get(id(cl))
+    if fallback is None:
+        if timeout is not None:
+            await asyncio.wait_for(cl.connect(), timeout=timeout)
+        else:
+            await cl.connect()
+        return
+
+    account_label = label or fallback.label
+    _apply_client_proxy(cl, None, None)
+    try:
+        await asyncio.wait_for(cl.connect(), timeout=fallback.direct_timeout)
+    except (asyncio.CancelledError, AuthKeyDuplicatedError):
+        raise
+    except Exception as exc:
+        try:
+            await _disconnect_for_reconnect(cl)
+        except Exception:
+            pass
+        _apply_client_proxy(cl, fallback.proxy, fallback.connection)
+        print(
+            f"Direct connection failed for '{account_label}' ({type(exc).__name__}); "
+            f"falling back to proxy {_describe_proxy(fallback.proxy)}.",
+            file=sys.stderr,
+        )
+        if timeout is not None:
+            await asyncio.wait_for(cl.connect(), timeout=timeout)
+        else:
+            await cl.connect()
+        return
+
+    print(
+        f"Telegram client '{account_label}' connected directly (without proxy).",
+        file=sys.stderr,
+    )
 
 
 def _get_proxy_env(name: str, label: str) -> Optional[str]:
@@ -766,15 +973,30 @@ def _build_client(session: Any, label: str) -> TelegramClient:
             # name Windows cannot create at all. Keep it in memory, as it reads.
             session = MemorySession()
     proxy, connection = _build_proxy_for_label(label)
+    proxy_mode = _get_proxy_mode(label)
     kwargs: dict[str, Any] = {}
-    if proxy is not None:
-        kwargs["proxy"] = proxy
-    if connection is not None:
-        kwargs["connection"] = connection
+    if proxy_mode == "fallback":
+        direct_timeout = _get_direct_connect_timeout(label)
+        if proxy is None:
+            proxy, connection = _build_env_fallback_proxy()
+    else:
+        direct_timeout = None
+        if proxy is not None:
+            kwargs["proxy"] = proxy
+        if connection is not None:
+            kwargs["connection"] = connection
     # Read flood sleep threshold dynamically so runtime env changes take effect
     kwargs["flood_sleep_threshold"] = _get_flood_sleep_threshold()
     kwargs.update(client_identity_kwargs())
-    return TelegramClient(session, TELEGRAM_API_ID, TELEGRAM_API_HASH, **kwargs)
+    client = TelegramClient(session, TELEGRAM_API_ID, TELEGRAM_API_HASH, **kwargs)
+    if proxy_mode == "fallback" and proxy is not None and direct_timeout is not None:
+        _client_proxy_fallbacks[id(client)] = _ProxyFallbackConfig(
+            label=label,
+            proxy=proxy,
+            connection=connection,
+            direct_timeout=direct_timeout,
+        )
+    return client
 
 
 # --- Session pool ------------------------------------------------------------
@@ -1315,7 +1537,7 @@ async def _force_reconnect(cl: TelegramClient):
     except Exception:
         pass
     try:
-        await asyncio.wait_for(cl.connect(), timeout=_RECONNECT_TIMEOUT)
+        await connect_client(cl, timeout=_RECONNECT_TIMEOUT)
     except AuthKeyDuplicatedError as exc:
         # Telegram permanently invalidates an auth key used from two IPs at
         # once, so retrying here can never succeed — surface it instead of

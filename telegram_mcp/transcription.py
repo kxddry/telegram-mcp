@@ -40,7 +40,12 @@ from typing import Optional
 import httpx
 from telethon.tl import functions
 
-from telegram_mcp.runtime import account_is_premium, is_premium_rpc_error, logger
+from telegram_mcp.runtime import (
+    account_is_premium,
+    get_http_fallback_proxy_url,
+    is_premium_rpc_error,
+    logger,
+)
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -559,13 +564,22 @@ async def _post_audio(
         form["language"] = language
     form.update(extra or {})
     headers = {"Authorization": f"Bearer {cfg.api_key}"} if cfg.api_key else {}
-    async with httpx.AsyncClient(timeout=cfg.timeout) as client:
-        resp = await client.post(
-            cfg.url,
-            headers=headers,
-            data=form,
-            files={"file": (filename, bytes(data), mime)},
-        )
+    files = {"file": (filename, bytes(data), mime)}
+    fallback_proxy = get_http_fallback_proxy_url()
+    if fallback_proxy is None:
+        async with httpx.AsyncClient(timeout=cfg.timeout) as client:
+            resp = await client.post(cfg.url, headers=headers, data=form, files=files)
+        resp.raise_for_status()
+        return resp.json()
+
+    try:
+        async with httpx.AsyncClient(timeout=cfg.timeout, trust_env=False) as client:
+            resp = await client.post(cfg.url, headers=headers, data=form, files=files)
+    except httpx.TransportError:
+        async with httpx.AsyncClient(
+            timeout=cfg.timeout, proxy=fallback_proxy, trust_env=False
+        ) as client:
+            resp = await client.post(cfg.url, headers=headers, data=form, files=files)
     resp.raise_for_status()
     return resp.json()
 
